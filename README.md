@@ -2,6 +2,10 @@
 
 Primera versión para archivos de video: YOLO y ByteTrack ejecutan inferencia en Python; NestJS valida, registra y publica eventos; Next.js muestra los resultados. RTSP queda como extensión futura y no está implementado.
 
+## Prueba de cámara en vivo
+
+El panel muestra la transmisión pública de [Main Street, Canmore](https://www.youtube.com/watch?v=_0wPODlF9wU) mediante el reproductor de YouTube, si el proveedor permite su inserción. Esta vista es solo de visualización: el worker todavía no recibe sus fotogramas, no analiza el semáforo y no genera alertas de esta cámara. La fuente de análisis y su autorización deben definirse antes de conectar la detección en vivo. Las métricas existentes pertenecen a eventos previamente registrados y no demuestran que esta cámara esté siendo analizada.
+
 ## Inicio
 
 1. Copie `.env.example` a `.env` y sustituya todas las contraseñas y secretos. Ajuste `NEXT_PUBLIC_API_URL` a la dirección del backend accesible desde el navegador y `CORS_ORIGIN` a la del frontend.
