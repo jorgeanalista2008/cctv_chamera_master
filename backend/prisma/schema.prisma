@@ -1,0 +1,56 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+}
+model Plate {
+  id String @id @default(uuid())
+  text String @unique
+  events TrafficEvent[]
+}
+model TrafficEvent {
+  eventId String @id @map("event_id")
+  workerId String
+  intersectionId String
+  cameraId String
+  sourceMode String
+  sourceFile String?
+  videoTimeSec Float?
+  capturedAt DateTime
+  trafficLightPhase String?
+  lane Int?
+  vehicleType String
+  speedKmh Float?
+  plateId String?
+  plate Plate? @relation(fields: [plateId], references: [id])
+  payload Json
+  createdAt DateTime @default(now())
+  @@index([capturedAt])
+  @@index([intersectionId, capturedAt])
+}
+model TrafficMetricWindow {
+  id String @id @default(uuid())
+  intersectionId String
+  windowStart DateTime
+  count Int @default(0)
+  speedSum Float @default(0)
+  speedCount Int @default(0)
+  @@unique([intersectionId, windowStart])
+}
+model TrafficAlert {
+  id String @id @default(uuid())
+  eventId String @unique
+  intersectionId String
+  kind String
+  value Float
+  createdAt DateTime @default(now())
+}
+model Calibration {
+  cameraId String @id
+  imagePoints Json
+  worldPoints Json
+  exitLine Json
+  updatedAt DateTime @updatedAt
+}

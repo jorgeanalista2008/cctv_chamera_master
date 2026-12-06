@@ -1,0 +1,54 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: traffic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: traffic
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U traffic"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  backend:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql://traffic:${POSTGRES_PASSWORD}@db:5432/traffic?schema=public
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
+      DASHBOARD_USER: ${DASHBOARD_USER:?Set DASHBOARD_USER}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?Set DASHBOARD_PASSWORD}
+      WORKER_ID: ${WORKER_ID:-worker-video-01}
+      WORKER_TOKEN: ${WORKER_TOKEN:?Set WORKER_TOKEN}
+      EVIDENCE_DIR: /evidences
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+    depends_on:
+      db: {condition: service_healthy}
+    volumes: ["evidences:/evidences"]
+    ports: ["3001:3001"]
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3001}
+    environment:
+      BACKEND_URL: http://backend:3001
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:3001}
+    ports: ["3000:3000"]
+    depends_on: [backend]
+  worker:
+    build: ./worker
+    profiles: [worker]
+    environment:
+      API_URL: http://backend:3001/api/v1
+      WORKER_ID: ${WORKER_ID:-worker-video-01}
+      WORKER_TOKEN: ${WORKER_TOKEN:?Set WORKER_TOKEN}
+      INTERSECTION_ID: ${INTERSECTION_ID:-int-01}
+      CAMERA_ID: ${CAMERA_ID:-cam-01}
+      EVIDENCE_DIR: /evidences
+    volumes: ["./videos:/videos:ro", "./worker/data:/data", "evidences:/evidences"]
+    depends_on: [backend]
+    command: ["python", "-m", "traffic_worker", "/videos/input.mp4", "--calibration", "/data/calibration.json"]
+volumes:
+  postgres_data:
+  evidences:

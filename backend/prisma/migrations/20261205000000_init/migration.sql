@@ -1,0 +1,7 @@
+CREATE TABLE "Plate" ("id" TEXT PRIMARY KEY, "text" TEXT NOT NULL UNIQUE);
+CREATE TABLE "TrafficEvent" ("event_id" TEXT PRIMARY KEY, "workerId" TEXT NOT NULL, "intersectionId" TEXT NOT NULL, "cameraId" TEXT NOT NULL, "sourceMode" TEXT NOT NULL, "sourceFile" TEXT, "videoTimeSec" DOUBLE PRECISION, "capturedAt" TIMESTAMP(3) NOT NULL, "trafficLightPhase" TEXT, "lane" INTEGER, "vehicleType" TEXT NOT NULL, "speedKmh" DOUBLE PRECISION, "plateId" TEXT REFERENCES "Plate"("id"), "payload" JSONB NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX "TrafficEvent_capturedAt_idx" ON "TrafficEvent"("capturedAt");
+CREATE INDEX "TrafficEvent_intersectionId_capturedAt_idx" ON "TrafficEvent"("intersectionId", "capturedAt");
+CREATE TABLE "TrafficMetricWindow" ("id" TEXT PRIMARY KEY, "intersectionId" TEXT NOT NULL, "windowStart" TIMESTAMP(3) NOT NULL, "count" INTEGER NOT NULL DEFAULT 0, "speedSum" DOUBLE PRECISION NOT NULL DEFAULT 0, "speedCount" INTEGER NOT NULL DEFAULT 0, UNIQUE("intersectionId", "windowStart"));
+CREATE TABLE "TrafficAlert" ("id" TEXT PRIMARY KEY, "eventId" TEXT NOT NULL UNIQUE, "intersectionId" TEXT NOT NULL, "kind" TEXT NOT NULL, "value" DOUBLE PRECISION NOT NULL, "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE "Calibration" ("cameraId" TEXT PRIMARY KEY, "imagePoints" JSONB NOT NULL, "worldPoints" JSONB NOT NULL, "exitLine" JSONB NOT NULL, "updatedAt" TIMESTAMP(3) NOT NULL);
