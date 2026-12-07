@@ -20,6 +20,7 @@ services:
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?Set DASHBOARD_PASSWORD}
       WORKER_ID: ${WORKER_ID:-worker-video-01}
       WORKER_TOKEN: ${WORKER_TOKEN:?Set WORKER_TOKEN}
+      SPEED_LIMIT_KMH: ${SPEED_LIMIT_KMH:-60}
       EVIDENCE_DIR: /evidences
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
     depends_on:
@@ -45,6 +46,9 @@ services:
       WORKER_TOKEN: ${WORKER_TOKEN:?Set WORKER_TOKEN}
       INTERSECTION_ID: ${INTERSECTION_ID:-int-01}
       CAMERA_ID: ${CAMERA_ID:-cam-01}
+      SPEED_LIMIT_KMH: ${SPEED_LIMIT_KMH:-60}
+      PLATE_MODEL: ${PLATE_MODEL:-}
+      PLATE_REGEX: ${PLATE_REGEX:-[A-Z0-9]{5,10}}
       EVIDENCE_DIR: /evidences
     volumes: ["./videos:/videos:ro", "./worker/data:/data", "evidences:/evidences"]
     depends_on: [backend]

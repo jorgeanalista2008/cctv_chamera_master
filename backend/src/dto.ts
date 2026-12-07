@@ -6,7 +6,7 @@ class PlateDto { @IsString() @MaxLength(32) text!:string; @IsString() @MaxLength
 class Speed { @IsNumber() @Min(0) value_kmh!:number; @IsIn(['homography']) method!:string; @IsNumber() @Min(0) distance_meters!:number; @IsNumber() @Min(0.001) elapsed_seconds!:number; @IsNumber() @Min(0) @Max(1) confidence!:number; }
 export class EventDto {
  @IsUUID() event_id!:string; @IsString() @MaxLength(100) worker_id!:string; @IsString() @MaxLength(100) intersection_id!:string; @IsString() @MaxLength(100) camera_id!:string;
- @IsIn(['VIDEO_FILE','RTSP']) source_mode!:string; @IsOptional() @IsString() @MaxLength(255) source_file?:string; @IsOptional() @IsNumber() @Min(0) video_time_sec?:number; @IsDateString() captured_at!:string;
+ @IsIn(['VIDEO_FILE','RTSP','YOUTUBE']) source_mode!:string; @IsOptional() @IsString() @MaxLength(255) source_file?:string; @IsOptional() @IsNumber() @Min(0) video_time_sec?:number; @IsDateString() captured_at!:string;
  @IsOptional() @IsIn(['RED','YELLOW','GREEN','UNKNOWN']) traffic_light_phase?:string; @IsOptional() @IsInt() @Min(1) lane?:number;
  @IsDefined() @ValidateNested() @Type(() => Tracking) tracking!:Tracking; @IsDefined() @ValidateNested() @Type(() => Vehicle) vehicle!:Vehicle; @IsOptional() @ValidateNested() @Type(() => PlateDto) plate?:PlateDto; @IsOptional() @ValidateNested() @Type(() => Speed) speed?:Speed;
 }

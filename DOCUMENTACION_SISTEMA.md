@@ -2,23 +2,25 @@
 
 ## Objetivo
 
-Analizar inicialmente archivos de video de intersecciones semaforizadas para registrar vehículos, leer matrículas y estimar velocidades. La arquitectura separa la inferencia del backend y permite incorporar una fuente RTSP en una fase posterior.
+Analizar en tiempo real emisiones de cámaras RTSP, transmisiones en vivo de YouTube o archivos de video de intersecciones semaforizadas para detectar vehículos, leer matrículas, estimar velocidades y visualizar el stream anotado en el panel web.
 
 ## Requisitos funcionales
 
+- Soportar fuentes en vivo (`RTSP`, `YOUTUBE` vía `yt-dlp`) con reconexión automática, además de archivos locales (`VIDEO_FILE`).
 - Clasificar vehículos como `CAR`, `MOTORCYCLE`, `BUS`, `TRUCK`, `VAN` o `UNKNOWN`.
 - Registrar matrícula normalizada, texto OCR crudo, confianza, validez de formato y evidencia.
 - Estimar velocidad en km/h mediante una homografía calibrada sobre el plano de la vía.
-- Consolidar un evento por vehículo al cruzar una línea de salida; registrar archivo, instante dentro del video y fecha UTC.
+- Consolidar un evento por vehículo al cruzar una línea de salida; registrar fuente, instante y fecha UTC.
+- Emitir fotogramas anotados (cajas, velocidad en vivo, línea de cruce y matrícula) al backend para visualización MJPEG en tiempo real.
 - Mantener eventos pendientes en SQLite y enviarlos en lotes cuando el backend esté disponible.
 - Validar y registrar eventos en PostgreSQL con idempotencia, métricas de 60 segundos, alertas y emisión por Socket.IO.
-- Mostrar indicadores, detecciones, evidencias, filtros de historial y configuración de calibración.
+- Mostrar stream anotado en vivo, indicadores, detecciones recientes, evidencias, filtros de historial y configuración de calibración.
 
 ## Arquitectura
 
-1. **Worker Python:** OpenCV abre el video y obtiene sus FPS; Ultralytics YOLO y ByteTrack detectan y siguen vehículos; una homografía transforma coordenadas al plano de la vía. Un detector de matrículas independiente y EasyOCR son opcionales. Los eventos se guardan en SQLite antes de enviarse por HTTP.
-2. **Backend NestJS:** valida los eventos, autentica al worker, persiste datos mediante Prisma y PostgreSQL, actualiza ventanas de métricas y alertas en una transacción y publica eventos mediante Socket.IO. El acceso al dashboard y a las evidencias requiere JWT.
-3. **Frontend Next.js:** presenta indicadores, historial filtrable, recortes de matrícula y edición de los puntos de calibración.
+1. **Worker Python:** OpenCV abre archivos locales, streams RTSP o URLs resueltas con `yt-dlp` para YouTube en vivo; Ultralytics YOLO y ByteTrack detectan y siguen vehículos; una homografía transforma coordenadas al plano de la vía. Un detector de matrículas independiente y EasyOCR son opcionales. Dibuja anotaciones sobre el fotograma y las envía como JPEG a `POST /api/v1/telemetry/frames/:camera`; los eventos de cruce se guardan en SQLite antes de enviarse por HTTP.
+2. **Backend NestJS:** valida los eventos, autentica al worker, persiste datos mediante Prisma y PostgreSQL, actualiza ventanas de métricas y alertas en una transacción, retransmite el stream MJPEG (`GET /api/v1/stream/:camera`) y publica eventos mediante Socket.IO. El acceso al dashboard, stream y evidencias requiere JWT o ticket temporal de stream.
+3. **Frontend Next.js:** presenta el stream anotado en vivo junto con las últimas detecciones en tiempo real, indicadores, historial filtrable, recortes de matrícula y edición de los puntos de calibración.
 4. **Infraestructura:** Docker Compose define PostgreSQL, backend, frontend y un worker activado mediante perfil. Un volumen compartido almacena evidencias.
 
 ## Contrato de evento
@@ -65,10 +67,10 @@ Matrícula, velocidad, fase y carril pueden omitirse si no están disponibles. E
 
 ## Estado de la primera implementación
 
-- La fuente implementada es un archivo local; RTSP sigue pendiente.
+- Las fuentes implementadas son archivos locales (`VIDEO_FILE`), cámaras `RTSP` y transmisiones en vivo `YOUTUBE` (mediante `yt-dlp`), con emisión MJPEG anotada hacia el backend y dashboard.
 - El modelo predeterminado de vehículos no distingue `VAN` de `CAR`. Para ALPR el operador debe proporcionar un modelo YOLO de matrículas y los pesos de EasyOCR.
 - La calibración se introduce como JSON y debe copiarse al worker; todavía no existe selección visual sobre un fotograma ni sincronización automática.
-- El tiempo transcurrido usa el índice de frame y los FPS del archivo. Si no se proporciona `--start-time`, la fecha se basa en el inicio del procesamiento, no en la captura real.
+- En fuentes en vivo, el tiempo transcurrido usa reloj monotónico y la fecha se toma en tiempo real (UTC); en archivos locales usa el índice de frame y los FPS del archivo (si no se proporciona `--start-time`, la fecha se basa en el inicio del procesamiento).
 - Los reintentos se realizan durante el procesamiento y en el siguiente arranque. La idempotencia protege el reenvío de un evento, pero volver a procesar el mismo video crea eventos nuevos.
 - El indicador de confianza de velocidad se basa en la cantidad de observaciones; no representa incertidumbre metrológica. Se requiere validación independiente antes de utilizar los resultados para sanciones.
 - El historial muestra como máximo 100 eventos. Las tarjetas agregan las últimas 60 ventanas disponibles, que no necesariamente corresponden a los últimos 60 minutos.

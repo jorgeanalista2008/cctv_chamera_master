@@ -50,4 +50,56 @@ class OutboxTest(unittest.TestCase):
             self.assertEqual(box.db.execute('SELECT id FROM outbox').fetchall(), [('two',)])
             box.db.close()
 
+    def test_source_mode_detection_and_url_sanitization(self):
+        self.assertEqual(worker.detect_source_mode('/videos/input.mp4'), 'VIDEO_FILE')
+        self.assertEqual(worker.detect_source_mode('rtsp://user:secret@192.168.1.20:554/h264'), 'RTSP')
+        self.assertEqual(
+            worker.detect_source_mode('https://www.youtube.com/watch?v=_0wPODlF9wU'),
+            'YOUTUBE',
+        )
+        self.assertEqual(
+            worker.sanitize_source_label('rtsp://user:secret@192.168.1.20:554/h264'),
+            'rtsp://192.168.1.20:554/h264',
+        )
+        self.assertEqual(worker.sanitize_source_label('/videos/demo.mp4'), 'demo.mp4')
+
+    def test_side_sign_change(self):
+        line = [[0, 100], [500, 100]]
+        self.assertLess(worker.side(line, (250, 90)), 0)
+        self.assertGreater(worker.side(line, (250, 110)), 0)
+        self.assertEqual(worker.side(line, (250, 100)), 0)
+
+    def test_extract_stream_from_html(self):
+        yt_html = '<iframe src="https://www.youtube.com/embed/abc123XYZ_9?autoplay=1"></iframe>'
+        self.assertEqual(
+            worker.extract_stream_from_html(yt_html),
+            ('youtube', 'https://www.youtube.com/watch?v=abc123XYZ_9'),
+        )
+        hls_html = '<script>const src="https://cdn.example.com/live/town-square/playlist.m3u8?token=1";</script>'
+        self.assertEqual(
+            worker.extract_stream_from_html(hls_html),
+            ('hls', 'https://cdn.example.com/live/town-square/playlist.m3u8?token=1'),
+        )
+        embed_html = '<div data-player="https://cams.seejh.ai/embed/townsquarecache"></div>'
+        self.assertEqual(
+            worker.extract_stream_from_html(embed_html),
+            ('embed', 'https://cams.seejh.ai/embed/townsquarecache'),
+        )
+        self.assertIsNone(worker.extract_stream_from_html('<html><body>No stream</body></html>'))
+
+    def test_pick_hls_variant_prefers_720p(self):
+        playlist = (
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:RESOLUTION=1920x1080,BANDWIDTH=2000000\n'
+            'stream_1080.m3u8\n'
+            '#EXT-X-STREAM-INF:RESOLUTION=1280x720,BANDWIDTH=1300000\n'
+            'stream_720.m3u8?token=abc\n'
+            '#EXT-X-STREAM-INF:RESOLUTION=640x360,BANDWIDTH=600000\n'
+            'stream_360.m3u8\n'
+        )
+        self.assertEqual(
+            worker.pick_hls_variant_from_playlist(playlist, 'https://cdn.example.com/manifest/video.m3u8'),
+            'https://cdn.example.com/manifest/stream_720.m3u8?token=abc',
+        )
+
 if __name__ == '__main__': unittest.main()
