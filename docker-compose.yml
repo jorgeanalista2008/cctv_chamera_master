@@ -52,7 +52,7 @@ services:
       EVIDENCE_DIR: /evidences
     volumes: ["./videos:/videos:ro", "./worker/data:/data", "evidences:/evidences"]
     depends_on: [backend]
-    command: ["python", "-m", "traffic_worker", "/videos/input.mp4", "--calibration", "/data/calibration.json"]
+    command: ["python", "-m", "traffic_worker"]
 volumes:
   postgres_data:
   evidences:

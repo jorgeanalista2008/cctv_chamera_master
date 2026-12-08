@@ -1,6 +1,7 @@
 import {
   Module,
   Injectable,
+  OnModuleInit,
   CanActivate,
   ExecutionContext,
   UnauthorizedException,
@@ -16,16 +17,17 @@ import {
   Req,
   Res,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { JwtModule, JwtService } from '@nestjs/jwt';
 import { WebSocketGateway, WebSocketServer, OnGatewayConnection } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { PrismaClient, Prisma } from '@prisma/client';
-import { timingSafeEqual } from 'crypto';
+import { randomBytes, scrypt, timingSafeEqual } from 'crypto';
 import { EventEmitter } from 'events';
 import { Response, Request } from 'express';
 import { resolve, sep } from 'path';
-import { BatchDto, CalibrationDto, LoginDto } from './dto';
+import { BatchDto, CalibrationDto, CameraDto, LoginDto } from './dto';
 
 const eq = (a: string, b: string) => {
   const x = Buffer.from(a);
@@ -34,15 +36,37 @@ const eq = (a: string, b: string) => {
 };
 
 const CAMERA_ID_RE = /^[\w-]+$/;
+const SIGNAL_PHASES = ['RED', 'YELLOW', 'GREEN', 'WALK', 'DONT_WALK', 'UNKNOWN'];
 
 @Injectable()
-class Db extends PrismaClient {}
+class Db extends PrismaClient implements OnModuleInit {
+  async onModuleInit() {
+    const username = process.env.DASHBOARD_USER!;
+    if (await this.dashboardUser.findUnique({ where: { username } })) return;
+
+    const salt = randomBytes(16).toString('hex');
+    const key = await derivePassword(process.env.DASHBOARD_PASSWORD!, salt);
+    await this.dashboardUser.createMany({
+      data: [{ username, passwordHash: salt + ':' + key.toString('hex') }],
+      skipDuplicates: true,
+    });
+  }
+}
+
+function derivePassword(password: string, salt: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (error, key) => {
+      if (error) reject(error);
+      else resolve(key);
+    });
+  });
+}
 
 @Injectable()
 class LiveStreamStore {
   private readonly cameras = new Map<
     string,
-    { frame: Buffer; updatedAt: number; emitter: EventEmitter }
+    { frame: Buffer; reference?: Buffer; signals?: { phases: string[]; updatedAt: number }; updatedAt: number; emitter: EventEmitter }
   >();
 
   private getOrCreate(cameraId: string) {
@@ -62,6 +86,20 @@ class LiveStreamStore {
     entry.frame = frame;
     entry.updatedAt = Date.now();
     entry.emitter.emit('frame', frame);
+  }
+
+  pushReference(cameraId: string, frame: Buffer, phases: string[]) {
+    const entry = this.getOrCreate(cameraId);
+    entry.reference = frame;
+    entry.signals = { phases, updatedAt: Date.now() };
+  }
+
+  getSignals(cameraId: string) {
+    return this.cameras.get(cameraId)?.signals;
+  }
+
+  getReference(cameraId: string) {
+    return this.cameras.get(cameraId)?.reference;
   }
 
   /** Returns the most recently received JPEG frame for a camera, if any. */
@@ -154,14 +192,14 @@ class Api {
   ) {}
 
   @Post('auth/login')
-  login(@Body() body: LoginDto) {
-    if (
-      !eq(body.username, process.env.DASHBOARD_USER || '') ||
-      !eq(body.password, process.env.DASHBOARD_PASSWORD || '')
-    ) {
+  async login(@Body() body: LoginDto) {
+    const user = await this.db.dashboardUser.findUnique({ where: { username: body.username } });
+    const [salt, hash] = user?.passwordHash.split(':') ?? ['0'.repeat(32), '0'.repeat(128)];
+    const candidate = await derivePassword(body.password, salt);
+    if (!timingSafeEqual(candidate, Buffer.from(hash, 'hex')) || !user) {
       throw new UnauthorizedException();
     }
-    return { access_token: this.jwt.sign({ sub: body.username }, { expiresIn: '8h' }) };
+    return { access_token: this.jwt.sign({ sub: user.username }, { expiresIn: '8h' }) };
   }
 
   @Post('auth/stream-token')
@@ -177,7 +215,15 @@ class Api {
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
       throw new BadRequestException('Expected image/jpeg body');
     }
-    this.streams.push(camera, req.body);
+    if (req.query.reference === '1') {
+      const phases = typeof req.query.phases === 'string' ? req.query.phases.split(',') : [];
+      if (phases.length > 20 || phases.some((phase) => !SIGNAL_PHASES.includes(phase))) {
+        throw new BadRequestException('Invalid signal phases');
+      }
+      this.streams.pushReference(camera, req.body, phases);
+    } else {
+      this.streams.push(camera, req.body);
+    }
     return { ok: true };
   }
 
@@ -211,15 +257,30 @@ class Api {
     });
   }
 
+  @Get('stream/:camera/signals')
+  @UseGuards(JwtAuthGuard)
+  signals(@Param('camera') camera: string, @Res({ passthrough: true }) res: Response) {
+    if (!CAMERA_ID_RE.test(camera)) throw new BadRequestException('Invalid camera ID');
+    res.setHeader('Cache-Control', 'no-store');
+    const signals = this.streams.getSignals(camera);
+    const current = signals && Date.now() - signals.updatedAt < 12000;
+    return { phases: current ? signals.phases : [], updatedAt: current ? signals.updatedAt : null };
+  }
+
   @Get('stream/:camera/snapshot')
   @UseGuards(StreamAuthGuard)
-  snapshot(@Param('camera') camera: string, @Res() res: Response) {
+  snapshot(
+    @Param('camera') camera: string,
+    @Query('reference') reference: string | undefined,
+    @Res() res: Response,
+  ) {
     if (!CAMERA_ID_RE.test(camera)) throw new BadRequestException('Invalid camera ID');
-    const latest = this.streams.getLatest(camera);
-    if (!latest) throw new NotFoundException('No frame available for camera');
+    const rawFrame = reference === '1' ? this.streams.getReference(camera) : undefined;
+    const frame = rawFrame ?? this.streams.getLatest(camera)?.frame;
+    if (!frame) throw new NotFoundException('No frame available for camera');
     res.setHeader('Content-Type', 'image/jpeg');
     res.setHeader('Cache-Control', 'no-store');
-    res.send(latest.frame);
+    res.send(frame);
   }
 
   @Post('telemetry/events/batch')
@@ -227,6 +288,13 @@ class Api {
   async batch(@Body() body: BatchDto, @Req() req: Request) {
     if (body.events.some((e) => e.worker_id !== req.header('X-Worker-Id'))) {
       throw new BadRequestException('worker_id mismatch');
+    }
+    for (const event of body.events) {
+      const change = event.lane_change;
+      if (change && (event.vehicle.type === 'PERSON' || change.from_lane === change.to_lane
+        || !change.trajectory.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)))) {
+        throw new BadRequestException('Invalid lane change');
+      }
     }
     const results = [];
     for (const e of body.events) {
@@ -290,6 +358,11 @@ class Api {
               },
             });
           }
+          if (e.lane_change?.restricted && !(speed !== undefined && speed > limit)) {
+            await tx.trafficAlert.create({
+              data: { eventId: e.event_id, intersectionId: e.intersection_id, kind: 'LANE_CHANGE_REVIEW', value: 1 },
+            });
+          }
           return event;
         });
         this.gateway.server.emit('traffic.event', saved.payload);
@@ -315,26 +388,70 @@ class Api {
     @Query('plate') plate?: string,
     @Query('type') type?: string,
     @Query('minSpeed') minSpeed?: string,
+    @Query('camera') camera?: string,
+    @Query('phase') phase?: string,
+    @Query('movement') movement?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
   ) {
     const n = minSpeed === undefined ? undefined : Number(minSpeed);
     if (n !== undefined && (!Number.isFinite(n) || n < 0)) {
       throw new BadRequestException('Invalid minSpeed');
     }
-    return this.db.trafficEvent.findMany({
-      where: {
-        plate: plate ? { text: { contains: plate.toUpperCase() } } : undefined,
-        vehicleType: type || undefined,
-        speedKmh: n === undefined ? undefined : { gte: n },
-      },
-      orderBy: { capturedAt: 'desc' },
-      take: 100,
-    });
+    if (phase && !SIGNAL_PHASES.includes(phase)) {
+      throw new BadRequestException('Invalid phase');
+    }
+    if (movement && !['lane-change', 'review'].includes(movement)) {
+      throw new BadRequestException('Invalid movement filter');
+    }
+    const where: Prisma.TrafficEventWhereInput = {
+      plate: plate?.trim() ? { text: { contains: plate.trim(), mode: 'insensitive' } } : undefined,
+      vehicleType: type || undefined,
+      cameraId: camera?.trim() || undefined,
+      speedKmh: n === undefined ? undefined : { gte: n },
+      trafficLightPhase: phase && phase !== 'UNKNOWN' ? phase : undefined,
+      payload: movement ? {
+        path: ['lane_change', 'restricted'],
+        ...(movement === 'review' ? { equals: true } : { not: Prisma.AnyNull }),
+      } : undefined,
+      OR: phase === 'UNKNOWN' ? [{ trafficLightPhase: null }, { trafficLightPhase: 'UNKNOWN' }] : undefined,
+    };
+    const orderBy: Prisma.TrafficEventOrderByWithRelationInput[] = [
+      { capturedAt: 'desc' }, { eventId: 'desc' },
+    ];
+    if (page === undefined && pageSize === undefined) {
+      return this.db.trafficEvent.findMany({ where, orderBy, take: 100 });
+    }
+
+    const size = Number(pageSize ?? 20);
+    const requested = Number(page ?? 1);
+    if (!Number.isSafeInteger(requested) || requested < 1
+      || !Number.isSafeInteger(size) || size < 1 || size > 100) {
+      throw new BadRequestException('Invalid pagination');
+    }
+    return this.db.$transaction(async (tx) => {
+      const total = await tx.trafficEvent.count({ where });
+      const totalPages = Math.max(1, Math.ceil(total / size));
+      const current = Math.min(requested, totalPages);
+      const rows = await tx.trafficEvent.findMany({
+        where, orderBy, skip: (current - 1) * size, take: size,
+      });
+      return { rows, total, page: current, totalPages };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   @Get('metrics')
   @UseGuards(JwtAuthGuard)
-  metrics() {
-    return this.db.trafficMetricWindow.findMany({ orderBy: { windowStart: 'desc' }, take: 60 });
+  async metrics(@Query('camera') camera?: string) {
+    if (!camera) {
+      return this.db.trafficMetricWindow.findMany({ orderBy: { windowStart: 'desc' }, take: 60 });
+    }
+    const totals = await this.db.trafficEvent.aggregate({
+      where: { cameraId: camera, capturedAt: { gte: new Date(Date.now() - 3600000) } },
+      _count: { _all: true, speedKmh: true },
+      _sum: { speedKmh: true },
+    });
+    return [{ count: totals._count._all, speedCount: totals._count.speedKmh, speedSum: totals._sum.speedKmh ?? 0 }];
   }
 
   @Get('alerts')
@@ -343,30 +460,132 @@ class Api {
     return this.db.trafficAlert.findMany({ orderBy: { createdAt: 'desc' }, take: 100 });
   }
 
+  @Get('cameras')
+  @UseGuards(JwtAuthGuard)
+  async cameras() {
+    const rows = await this.db.camera.findMany({ orderBy: { code: 'asc' } });
+    return rows.map(({ code, location, sourceUrl }) => {
+      const url = new URL(sourceUrl);
+      const videoId = url.hostname === 'youtu.be' ? url.pathname.slice(1)
+        : ['youtube.com', 'www.youtube.com'].includes(url.hostname) ? url.searchParams.get('v') : null;
+      return {
+        code, location,
+        ...(videoId && /^[A-Za-z0-9_-]{11}$/.test(videoId) && { youtubeId: videoId }),
+      };
+    });
+  }
+
+  @Post('cameras')
+  @UseGuards(JwtAuthGuard)
+  async registerCamera(@Body() dto: CameraDto) {
+    const location = dto.location.trim();
+    const sourceUrl = dto.sourceUrl.trim();
+    if (!location) throw new BadRequestException('Camera location is required');
+    try {
+      const source = new URL(sourceUrl);
+      if (!['rtsp:', 'rtsps:', 'http:', 'https:'].includes(source.protocol) || !source.hostname) {
+        throw new Error('Invalid source');
+      }
+    } catch {
+      throw new BadRequestException('Expected an RTSP or HTTP(S) camera URL');
+    }
+    try {
+      return await this.db.camera.create({
+        data: { code: dto.code, sourceUrl, location },
+        select: { code: true, location: true },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('Camera code already registered');
+      }
+      throw error;
+    }
+  }
+
+  @Get('worker/cameras/:camera')
+  @UseGuards(WorkerAuthGuard)
+  async workerCamera(@Param('camera') camera: string) {
+    const [source, calibration] = await Promise.all([
+      this.db.camera.findUnique({ where: { code: camera } }),
+      this.calibration(camera),
+    ]);
+    if (!source) throw new NotFoundException('Camera not registered');
+    return { sourceUrl: source.sourceUrl, calibration };
+  }
+
   @Get('calibrations/:camera')
   @UseGuards(JwtAuthGuard)
-  calibration(@Param('camera') camera: string) {
-    return this.db.calibration.findUnique({ where: { cameraId: camera } });
+  async calibration(@Param('camera') camera: string) {
+    const row = await this.db.calibration.findUnique({ where: { cameraId: camera } });
+    if (!row) return null;
+    const { settings, ...calibration } = row;
+    return { ...calibration, ...(settings as Prisma.JsonObject | null) };
   }
 
   @Put('calibrations/:camera')
   @UseGuards(JwtAuthGuard)
   async saveCalibration(@Param('camera') camera: string, @Body() dto: CalibrationDto) {
-    for (const points of [dto.imagePoints, dto.worldPoints, dto.exitLine]) {
+    if (!CAMERA_ID_RE.test(camera) || camera.length > 100) {
+      throw new BadRequestException('Invalid camera code');
+    }
+    const lines = dto.exitLines ?? (dto.exitLine ? [dto.exitLine] : []);
+    const lanes = dto.lanes ?? [];
+    const rules = dto.laneRules ?? [];
+    if ((!lines.length && !lanes.length) || lines.some((line) => !Array.isArray(line) || line.length !== 2)) {
+      throw new BadRequestException('Expected an exit line or a lane');
+    }
+    for (const points of [dto.imagePoints, dto.worldPoints, ...lines,
+      ...lanes.map((lane) => lane.points), ...rules.map((rule) => rule.segment)]) {
       if (!points.every((p) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite))) {
         throw new BadRequestException('Expected pairs of finite coordinates');
       }
     }
+    if (lines.some(([a, b]) => a[0] === b[0] && a[1] === b[1])) {
+      throw new BadRequestException('Exit line endpoints must be distinct');
+    }
+    const regions = dto.signalRegions;
+    if (regions && (regions.length !== lines.length || regions.some((r) =>
+      r !== null && (!Array.isArray(r) || r.length !== 4 || !r.every(Number.isSafeInteger)
+        || r[0] < 0 || r[1] < 0 || r[0] >= r[2] || r[1] >= r[3])))) {
+      throw new BadRequestException('Expected a valid pixel rectangle or null for each exit line');
+    }
+    if (dto.crossingTypes && dto.crossingTypes.length !== lines.length) {
+      throw new BadRequestException('Expected a crossing type per line');
+    }
+    const ids = new Set(lanes.map((lane) => lane.id));
+    const names = new Set(lanes.map((lane) => lane.name.trim().toLowerCase()));
+    if (ids.size !== lanes.length || names.size !== lanes.length || names.has('') || lanes.some(({ points }) =>
+      new Set(points.map((point) => point.join(','))).size !== points.length
+      || Math.abs(points.reduce((sum, [x, y], index) => {
+        const [nextX, nextY] = points[(index + 1) % points.length];
+        return sum + x * nextY - y * nextX;
+      }, 0)) < 2)) {
+      throw new BadRequestException('Expected distinct lane polygons and names');
+    }
+    if (rules.some(({ fromLane, toLane, segment: [a, b] }) =>
+      !ids.has(fromLane) || !ids.has(toLane) || fromLane === toLane || (a[0] === b[0] && a[1] === b[1]))) {
+      throw new BadRequestException('Expected a directed rule between two existing lanes and a valid segment');
+    }
+    const settings: Prisma.InputJsonObject = {
+      ...(dto.exitLines && { exitLines: dto.exitLines }),
+      ...(regions && { signalRegions: regions }),
+      ...(dto.crossingTypes && { crossingTypes: dto.crossingTypes }),
+      ...(dto.lanes && { lanes: lanes.map(({ id, name, points }) => ({ id, name: name.trim(), points })) }),
+      ...(dto.laneRules && { laneRules: rules.map(({ fromLane, toLane, segment }) => ({ fromLane, toLane, segment })) }),
+      ...(typeof dto.measureSpeed === 'boolean' && { measureSpeed: dto.measureSpeed }),
+    };
     const data = {
       imagePoints: dto.imagePoints,
       worldPoints: dto.worldPoints,
-      exitLine: dto.exitLine,
+      exitLine: lines[0] ?? Prisma.JsonNull,
+      settings,
     };
-    return this.db.calibration.upsert({
+    await this.db.calibration.upsert({
       where: { cameraId: camera },
       create: { cameraId: camera, ...data },
       update: data,
     });
+    return this.calibration(camera);
   }
 
   @Get('evidences/:date/:intersection/:file')

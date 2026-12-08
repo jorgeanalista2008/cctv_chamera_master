@@ -69,6 +69,50 @@ class OutboxTest(unittest.TestCase):
         self.assertGreater(worker.side(line, (250, 110)), 0)
         self.assertEqual(worker.side(line, (250, 100)), 0)
 
+    def test_crossing_requires_segment_and_monitored_direction(self):
+        line = [[0, 100], [500, 100]]
+        self.assertAlmostEqual(worker.crossing_fraction(line, (250, 90), (250, 130), 'positive'), 0.25)
+        self.assertIsNone(worker.crossing_fraction(line, (550, 90), (550, 130)))
+        self.assertIsNone(worker.crossing_fraction(line, (250, 130), (250, 90), 'positive'))
+        self.assertIsNone(worker.crossing_fraction(line, (250, 90), (250, 100)))
+
+    def test_selects_first_of_multiple_crossing_lines(self):
+        lines = [[[5, 15], [15, 15]], [[5, 10], [15, 10]]]
+        self.assertEqual(worker.first_crossing(lines, (10, 0), (10, 20), None), (0.5, 1))
+        self.assertEqual(worker.first_crossing(lines, (20, 0), (20, 20), None), (None, None))
+
+    def test_pedestrian_crosses_only_pedestrian_line(self):
+        lines = [[[5, 10], [15, 10]], [[5, 15], [15, 15]]]
+        kinds = ['VEHICLE', 'PEDESTRIAN']
+        self.assertEqual(worker.first_crossing(lines, (10, 0), (10, 20), None, kinds, True), (0.75, 1))
+        self.assertEqual(worker.first_crossing(lines, (10, 0), (10, 20), None, kinds, False), (0.5, 0))
+        self.assertEqual(worker.screen_direction((10, 20), (12, 3)), 'UP')
+        self.assertEqual(worker.screen_direction((10, 20), (5, 21)), 'LEFT')
+
+    def test_lane_transition_requires_stability_and_directional_rule(self):
+        lanes = [
+            {'id': 'a', 'name': 'Carril A', 'points': [[0, 0], [10, 0], [10, 30], [0, 30]]},
+            {'id': 'b', 'name': 'Carril B', 'points': [[10, 0], [20, 0], [20, 30], [10, 30]]},
+        ]
+        rule = {'fromLane': 'a', 'toLane': 'b', 'segment': [[10, 0], [10, 15]]}
+        tracker = worker.LaneTracker(lanes, [rule])
+        for frame, x in enumerate([8, 8, 8, 11, 8, 11, 12]):
+            self.assertIsNone(tracker.observe(1, (x, 8), frame / 10, frame))
+        origin, destination, restricted = tracker.observe(1, (13, 8), 0.7, 7)
+        self.assertEqual((origin.lane, destination.lane, restricted), ('a', 'b', True))
+        self.assertIsNone(tracker.observe(1, (9, 8), 0.8, 8))
+        self.assertIsNone(tracker.observe(1, (8, 8), 0.9, 9))
+        self.assertFalse(tracker.observe(1, (7, 8), 1.0, 10)[2])
+        for frame, x in enumerate([8, 8, 8, 11, 12]):
+            self.assertIsNone(tracker.observe(2, (x, 20), frame / 10, frame))
+        self.assertFalse(tracker.observe(2, (13, 20), 0.5, 5)[2])
+
+    def test_phase_at_boundary_and_gap(self):
+        phases = [{'start': 1, 'end': 2, 'phase': 'GREEN'}, {'start': 2, 'end': 3, 'phase': 'RED'}]
+        self.assertEqual(worker.phase_at(phases, 1.99), 'GREEN')
+        self.assertEqual(worker.phase_at(phases, 2), 'RED')
+        self.assertEqual(worker.phase_at(phases, 3), 'UNKNOWN')
+
     def test_extract_stream_from_html(self):
         yt_html = '<iframe src="https://www.youtube.com/embed/abc123XYZ_9?autoplay=1"></iframe>'
         self.assertEqual(

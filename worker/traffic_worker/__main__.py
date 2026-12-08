@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import sqlite3
@@ -10,6 +11,9 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+
+from .geometry import orientation
+from .lanes import LaneTracker
 
 if 'SSL_CERT_FILE' not in os.environ and Path('/etc/ssl/certs/ca-certificates.crt').exists():
     os.environ['SSL_CERT_FILE'] = '/etc/ssl/certs/ca-certificates.crt'
@@ -66,7 +70,10 @@ def resolve_ytdlp_stream(url: str) -> str:
         'quiet': True,
         'no_warnings': True,
         'noplaylist': True,
-        'format': 'best[ext=mp4][vcodec!=none]/best[vcodec!=none]/best',
+        'socket_timeout': 8,
+        'retries': 1,
+        'extractor_retries': 1,
+        'format': 'best[ext=mp4][vcodec!=none]/bestvideo[protocol^=m3u8][height<=720]/best[vcodec!=none]/bestvideo',
     }
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -210,7 +217,8 @@ class LiveStreamSource:
     def __init__(self, source: str, reconnect_delay: float = 2.0):
         self.source = source
         self.reconnect_delay = reconnect_delay
-        self.fps = 15.0
+        self.connection = 0
+        self.media_seconds = None
 
     def _open_capture(self):
         stream_url = resolve_live_stream(self.source)
@@ -219,9 +227,6 @@ class LiveStreamSource:
         if not capture.isOpened():
             capture.release()
             raise RuntimeError(f'Unable to open live stream: {sanitize_source_label(self.source)}')
-        fps = capture.get(cv2.CAP_PROP_FPS)
-        if np.isfinite(fps) and 1.0 <= fps <= 120.0:
-            self.fps = float(fps)
         return capture
 
     def __iter__(self):
@@ -234,6 +239,7 @@ class LiveStreamSource:
                 if capture is None:
                     try:
                         capture = self._open_capture()
+                        self.connection += 1
                         delay = self.reconnect_delay
                         print(f'Connected to live stream: {sanitize_source_label(self.source)}', flush=True)
                     except Exception as exc:
@@ -248,6 +254,8 @@ class LiveStreamSource:
                     capture = None
                     time.sleep(delay)
                     continue
+                pts = capture.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                self.media_seconds = pts if math.isfinite(pts) and pts > 0 else None
                 yield index, time.monotonic() - start_mono, frame
                 index += 1
         finally:
@@ -305,7 +313,86 @@ def point_world(matrix, point):
 
 def side(line, point):
     a, b = line
-    return (b[0] - a[0]) * (point[1] - a[1]) - (b[1] - a[1]) * (point[0] - a[0])
+    return orientation(a, b, point)
+
+
+def crossing_fraction(line, previous, current, direction=None):
+    before, after = side(line, previous), side(line, current)
+    if before * after >= 0:
+        return None
+    if (direction == 'positive' and after < 0) or (direction == 'negative' and after > 0):
+        return None
+    fraction = before / (before - after)
+    x, y = (a + fraction * (b - a) for a, b in zip(previous, current))
+    (ax, ay), (bx, by) = line
+    dx, dy = bx - ax, by - ay
+    if 0 <= (x - ax) * dx + (y - ay) * dy <= dx * dx + dy * dy:
+        return fraction
+    return None
+
+
+def first_crossing(lines, previous, current, direction, crossing_types=None, pedestrian=False):
+    crossings = (
+        (fraction, index)
+        for index, line in enumerate(lines)
+        if (crossing_types is None or (crossing_types[index] == 'PEDESTRIAN') == pedestrian)
+        if (fraction := crossing_fraction(line, previous, current, direction)) is not None
+    )
+    return min(crossings, default=(None, None))
+
+
+def screen_direction(previous, current):
+    dx, dy = (b - a for a, b in zip(previous, current))
+    if abs(dx) >= abs(dy):
+        return 'RIGHT' if dx > 0 else 'LEFT'
+    return 'DOWN' if dy > 0 else 'UP'
+
+
+def visible_signal_phase(frame, region, crossing_type='VEHICLE'):
+    x1, y1, x2, y2 = region
+    if not (0 <= x1 < x2 <= frame.shape[1] and 0 <= y1 < y2 <= frame.shape[0]):
+        return 'UNKNOWN'
+    hue, saturation, value = cv2.split(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2HSV))
+    lit = (saturation >= 95) & (value >= 145)
+    if crossing_type == 'PEDESTRIAN':
+        masks = {
+            'WALK': (saturation <= 55) & (value >= 220),
+            'DONT_WALK': lit & ((hue <= 28) | (hue >= 170)),
+        }
+    else:
+        masks = {
+            'RED': lit & ((hue <= 10) | (hue >= 170)),
+            'YELLOW': lit & (hue >= 15) & (hue <= 35),
+            'GREEN': lit & (hue >= 40) & (hue <= 105),
+        }
+    candidates = [phase for phase, mask in masks.items() if np.count_nonzero(mask) >= 3]
+    return candidates[0] if len(candidates) == 1 else 'UNKNOWN'
+
+
+def load_phase_timeline(path):
+    intervals = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(intervals, list):
+        raise ValueError('Phase timeline must be a list of intervals')
+    previous_end = 0
+    for interval in intervals:
+        if not isinstance(interval, dict):
+            raise ValueError('Expected phase interval objects')
+        start, end, phase = (interval.get(key) for key in ('start', 'end', 'phase'))
+        if (
+            any(type(value) not in (float, int) or not math.isfinite(value) for value in (start, end))
+            or not previous_end <= start < end
+            or phase not in ('RED', 'YELLOW', 'GREEN')
+        ):
+            raise ValueError('Expected ordered, nonoverlapping phase intervals in video seconds')
+        previous_end = end
+    return intervals
+
+
+def phase_at(intervals, seconds):
+    for interval in intervals:
+        if interval['start'] <= seconds < interval['end']:
+            return interval['phase']
+    return 'UNKNOWN'
 
 
 def stamp(base, seconds):
@@ -353,6 +440,30 @@ def ocr_plate(frame, box, detector, reader, evidence, intersection, event_id, ca
     }
 
 
+def lane_evidence(recent_frames, previous, first, frame_width, frame_height, intersection, event_id, captured):
+    before = next((frame for index, frame in recent_frames if index == previous.frame), None)
+    after = next((frame for index, frame in recent_frames if index == first.frame), None)
+    if before is None or after is None:
+        return None
+    after = after.copy()
+    start, end = (
+        (round(x * after.shape[1] / frame_width), round(y * after.shape[0] / frame_height))
+        for x, y in (previous.point, first.point)
+    )
+    cv2.arrowedLine(after, start, end, (0, 170, 255), 3, cv2.LINE_AA, tipLength=0.22)
+    montage = np.hstack((before, after))
+    date = captured[:10]
+    name = event_id + '_lane.jpg'
+    try:
+        folder = Path(os.getenv('EVIDENCE_DIR', 'evidences')) / date / intersection
+        folder.mkdir(parents=True, exist_ok=True)
+        if cv2.imwrite(str(folder / name), montage):
+            return f'/api/v1/evidences/{date}/{intersection}/{name}'
+    except (OSError, cv2.error) as error:
+        print(f'{event_id}: could not save lane evidence ({error})', flush=True)
+    return None
+
+
 def draw_label(canvas, text, origin, bg_color, fg_color=(255, 255, 255)):
     x, y = origin
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -367,19 +478,35 @@ def draw_label(canvas, text, origin, bg_color, fg_color=(255, 255, 255)):
 def annotate_frame(
     frame,
     image_points,
-    exit_line,
+    exit_lines,
+    signal_phases,
+    crossing_types,
+    lanes,
+    lane_rules,
     tracks_overlay,
     recent_crossings,
     hud_text,
     speed_limit,
 ):
     canvas = frame.copy()
-    quad = np.asarray(image_points, dtype=np.int32).reshape((-1, 1, 2))
-    cv2.polylines(canvas, [quad], True, (180, 160, 40), 1, cv2.LINE_AA)
-    p1 = tuple(int(v) for v in exit_line[0])
-    p2 = tuple(int(v) for v in exit_line[1])
-    cv2.line(canvas, p1, p2, (0, 180, 255), 3, cv2.LINE_AA)
-    draw_label(canvas, 'LINEA DE CRUCE', (min(p1[0], p2[0]), max(24, min(p1[1], p2[1]) - 6)), (0, 140, 210))
+    if image_points is not None:
+        quad = np.asarray(image_points, dtype=np.int32).reshape((-1, 1, 2))
+        cv2.polylines(canvas, [quad], True, (180, 160, 40), 1, cv2.LINE_AA)
+    for lane in lanes:
+        polygon = np.asarray(lane['points'], dtype=np.int32)
+        cv2.polylines(canvas, [polygon], True, (250, 200, 60), 2, cv2.LINE_AA)
+        draw_label(canvas, lane['name'], tuple(polygon[0]), (100, 85, 15))
+    for rule in lane_rules:
+        a, b = (tuple(int(value) for value in point) for point in rule['segment'])
+        cv2.line(canvas, a, b, (65, 65, 245), 3, cv2.LINE_AA)
+    for index, (line, phase, crossing_type) in enumerate(zip(exit_lines, signal_phases, crossing_types), 1):
+        p1, p2 = (tuple(int(v) for v in point) for point in line)
+        cv2.line(canvas, p1, p2, (0, 180, 255), 3, cv2.LINE_AA)
+        name = 'PEATONAL' if crossing_type == 'PEDESTRIAN' else 'CRUCE'
+        phase_text = {'WALK': 'PASO', 'DONT_WALK': 'NO PASAR'}.get(phase, phase)
+        label = f'{name} {index}' + (f' | {phase_text}' if phase != 'UNKNOWN' else '')
+        draw_label(canvas, label, (min(p1[0], p2[0]), max(24, min(p1[1], p2[1]) - 6)), (0, 140, 210))
+
 
     for item in tracks_overlay:
         x1, y1, x2, y2 = item['box']
@@ -387,6 +514,9 @@ def annotate_frame(
         is_speeding = kmh is not None and kmh > speed_limit
         color = (40, 40, 230) if is_speeding else ((0, 180, 255) if item.get('crossed') else (60, 190, 90))
         cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        if trajectory := item.get('trajectory'):
+            a, b = (tuple(int(value) for value in point) for point in trajectory)
+            cv2.arrowedLine(canvas, a, b, color, 3, cv2.LINE_AA, tipLength=0.25)
         parts = [f"{item['type']} #{item['track_id']}"]
         if kmh is not None:
             parts.append(f'{kmh:.1f} km/h')
@@ -405,7 +535,7 @@ def annotate_frame(
     return canvas
 
 
-async def push_annotated_frame(client, api, headers, camera, frame, quality):
+async def push_frame(client, api, headers, camera, frame, quality, *, reference=False, signal_phases=()):
     ok, encoded = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     if not ok:
         return
@@ -413,6 +543,7 @@ async def push_annotated_frame(client, api, headers, camera, frame, quality):
         await client.post(
             f'{api}/telemetry/frames/{camera}',
             content=encoded.tobytes(),
+            params={'reference': '1', **({'phases': ','.join(signal_phases)} if signal_phases else {})} if reference else None,
             headers={**headers, 'Content-Type': 'image/jpeg'},
             timeout=1.5,
         )
@@ -430,23 +561,76 @@ async def run(args):
     if not re.fullmatch(r'[\w-]+', camera):
         raise ValueError('Invalid camera ID')
 
-    config = json.loads(Path(args.calibration).read_text(encoding='utf-8'))
-    image = np.asarray(config['imagePoints'], dtype=np.float32)
-    world = np.asarray(config['worldPoints'], dtype=np.float32)
-    line = config['exitLine']
-    if image.shape != (4, 2) or world.shape != (4, 2) or np.asarray(line).shape != (2, 2):
-        raise ValueError('Calibration requires four image/world pairs and two exit points')
-    matrix = cv2.getPerspectiveTransform(image, world)
-    if abs(np.linalg.det(matrix)) < 1e-12:
-        raise ValueError('Degenerate homography')
+    api = os.getenv('API_URL', 'http://localhost:3001/api/v1').rstrip('/')
+    headers = {'X-Worker-Id': worker, 'X-Worker-Token': token}
+    registered = None
+    if not args.video or not args.calibration:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(f'{api}/worker/cameras/{camera}', headers=headers)
+            response.raise_for_status()
+            registered = response.json()
+    video = args.video or registered['sourceUrl']
+    config = (
+        json.loads(Path(args.calibration).read_text(encoding='utf-8'))
+        if args.calibration else registered['calibration']
+    )
+    image = None
+    matrix = None
+    lines = []
+    signal_regions = []
+    crossing_types = []
+    measure_speed = False
+    lanes = []
+    lane_rules = []
+    if config is not None:
+        image = np.asarray(config['imagePoints'], dtype=np.float32)
+        world = np.asarray(config['worldPoints'], dtype=np.float32)
+        lines = config.get('exitLines')
+        if lines is None:
+            lines = [config['exitLine']]
+        if lines == [None]:
+            lines = []
+        lanes = config.get('lanes') or []
+        lane_rules = config.get('laneRules') or []
+        if image.shape != (4, 2) or world.shape != (4, 2) or not (lines or lanes):
+            raise ValueError('Calibration requires four image/world pairs and at least one exit line')
+        for line in lines:
+            if np.asarray(line).shape != (2, 2) or line[0] == line[1]:
+                raise ValueError('Each exit line requires two distinct endpoints')
+        if not all(np.isfinite(points).all() for points in (image, world, np.asarray(lines, dtype=float))):
+            raise ValueError('Calibration coordinates must be finite')
+        signal_regions = config.get('signalRegions', [None] * len(lines))
+        if len(signal_regions) != len(lines) or any(
+            region is not None and (not isinstance(region, list) or len(region) != 4
+                                    or any(type(value) is not int for value in region))
+            for region in signal_regions
+        ):
+            raise ValueError('Provide one pixel rectangle or null per exit line')
+        crossing_types = config.get('crossingTypes', ['VEHICLE'] * len(lines))
+        if len(crossing_types) != len(lines) or any(kind not in ('VEHICLE', 'PEDESTRIAN') for kind in crossing_types):
+            raise ValueError('Provide one valid crossing type per exit line')
+        signal_history = [deque(maxlen=3) for _ in lines]
+        measure_speed = config.get('measureSpeed', True)
+        matrix = cv2.getPerspectiveTransform(image, world)
+        if abs(np.linalg.det(matrix)) < 1e-12:
+            raise ValueError('Degenerate homography')
 
-    live_mode = is_live_source(args.video)
-    source_mode = detect_source_mode(args.video)
-    source_label = sanitize_source_label(args.video)
+    else:
+        signal_history = []
+        print(f'{camera}: preview only; save a camera calibration and restart to record crossings', flush=True)
+
+    live_mode = is_live_source(video)
+    if args.phase_timeline and (live_mode or args.loop or not args.crossing_direction):
+        raise ValueError('Phase timeline requires a local video without loop and a crossing direction')
+    if args.phase_timeline and crossing_types != ['VEHICLE']:
+        raise ValueError('A phase timeline is supported for a single exit line')
+    phases = load_phase_timeline(args.phase_timeline) if args.phase_timeline else []
+    source_mode = detect_source_mode(video)
+    source_label = sanitize_source_label(video)
 
     if live_mode:
         start = datetime.now(timezone.utc)
-        source = LiveStreamSource(args.video)
+        source = LiveStreamSource(video)
     else:
         start = (
             datetime.fromisoformat(args.start_time.replace('Z', '+00:00'))
@@ -456,16 +640,27 @@ async def run(args):
         if start.tzinfo is None:
             raise ValueError('Start time must include timezone')
         start = start.astimezone(timezone.utc)
-        source = VideoFileSource(args.video, loop=args.loop)
+        source = VideoFileSource(video, loop=args.loop)
 
-    model = YOLO(args.model)
-    plate_detector = YOLO(args.plate_model) if args.plate_model else None
+    inference_size = args.inference_size or (416 if live_mode else 640)
+    inference_threads = args.inference_threads if args.inference_threads is not None else (1 if live_mode else None)
+    if inference_threads is not None:
+        import torch
+
+        torch.set_num_threads(inference_threads)
+        cv2.setNumThreads(inference_threads)
+    model = YOLO(args.model) if config is not None else None
+    if model is not None:
+        print(f'{camera}: YOLO input {inference_size}px; CPU threads {inference_threads or "auto"}', flush=True)
+    plate_detector = YOLO(args.plate_model) if model is not None and args.plate_model else None
     reader = None
     if plate_detector:
         import easyocr
 
         reader = easyocr.Reader(['en'], gpu=False)
 
+    lane_tracker = LaneTracker(lanes, lane_rules)
+    recent_frames = deque(maxlen=12)
     outbox = Outbox(args.outbox)
     states = {}
     completed_queue = deque(maxlen=2000)
@@ -473,19 +668,37 @@ async def run(args):
     recent_crossings = deque(maxlen=4)
     crossed_badges = {}
 
-    api = os.getenv('API_URL', 'http://localhost:3001/api/v1').rstrip('/')
-    headers = {'X-Worker-Id': worker, 'X-Worker-Token': token}
-    types = {2: 'CAR', 3: 'MOTORCYCLE', 5: 'BUS', 7: 'TRUCK'}
+    types = {2: 'CAR', 3: 'MOTORCYCLE', 5: 'BUS', 7: 'TRUCK'} if lanes or 'VEHICLE' in crossing_types else {}
+    if 'PEDESTRIAN' in crossing_types:
+        types[0] = 'PERSON'
     speed_limit = float(os.getenv('SPEED_LIMIT_KMH', '60'))
     stream_interval = (1.0 / args.stream_fps) if args.stream_fps > 0 else 0.0
     last_stream_push = 0.0
+    last_reference_push = -math.inf
+    last_outbox_flush = time.monotonic()
     fps_window_start = time.monotonic()
     fps_frames = 0
     measured_fps = 0.0
+    connection = None
 
     async with httpx.AsyncClient(timeout=10) as client:
         await outbox.flush(client, api, headers)
         for index, seconds, frame in source:
+            media_seconds = source.media_seconds if live_mode else seconds
+            if live_mode and connection != source.connection:
+                states.clear()
+                lane_tracker.tracks.clear()
+                recent_frames.clear()
+                completed_queue.clear()
+                completed_set.clear()
+                crossed_badges.clear()
+                connection = source.connection
+                for history in signal_history:
+                    history.clear()
+            signal_phases = []
+            for region, history, crossing_type in zip(signal_regions, signal_history, crossing_types):
+                history.append(visible_signal_phase(frame, region, crossing_type) if region else 'UNKNOWN')
+                signal_phases.append(history[-1] if len(history) == 3 and len(set(history)) == 1 else 'UNKNOWN')
             fps_frames += 1
             now_mono = time.monotonic()
             if now_mono - fps_window_start >= 1.0:
@@ -493,10 +706,28 @@ async def run(args):
                 fps_window_start = now_mono
                 fps_frames = 0
 
+            if not args.no_stream and now_mono - last_reference_push >= 3:
+                last_reference_push = now_mono
+                await push_frame(client, api, headers, camera, frame, args.stream_quality, reference=True,
+                                 signal_phases=signal_phases)
+
+            if model is None:
+                if not args.no_stream and now_mono - last_stream_push >= stream_interval:
+                    last_stream_push = now_mono
+                    draw_label(frame, 'VISTA PREVIA | SIN CALIBRACION', (10, 32), (20, 90, 110))
+                    await push_frame(client, api, headers, camera, frame, args.stream_quality)
+                continue
+
+            if lane_rules:
+                scale = min(1.0, 900 / frame.shape[1])
+                preview = cv2.resize(frame, (round(frame.shape[1] * scale), round(frame.shape[0] * scale)))
+                recent_frames.append((index, preview))
+
             result = model.track(
                 frame,
                 persist=True,
                 tracker='bytetrack.yaml',
+                imgsz=inference_size,
                 classes=list(types),
                 verbose=False,
             )[0]
@@ -513,15 +744,54 @@ async def run(args):
                     x1, y1, x2, y2 = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
                     vehicle_type = types.get(int(cls), 'UNKNOWN')
 
+                    point = ((float(box[0]) + float(box[2])) / 2, float(box[3]))
+                    if lanes and vehicle_type != 'PERSON':
+                        change = lane_tracker.observe(track, point, seconds, index)
+                        if change:
+                            previous, first, restricted = change
+                            event_id = str(uuid.uuid4())
+                            captured = stamp(start, first.timestamp)
+                            transition = {
+                                'from_lane': lane_tracker.names[previous.lane],
+                                'to_lane': lane_tracker.names[first.lane],
+                                'restricted': restricted,
+                                'trajectory': [list(previous.point), list(first.point)],
+                            }
+                            if restricted:
+                                evidence = lane_evidence(recent_frames, previous, first, frame.shape[1], frame.shape[0],
+                                                         intersection, event_id, captured)
+                                if evidence:
+                                    transition['snapshot_url'] = evidence
+                            outbox.add({
+                                'event_id': event_id,
+                                'worker_id': worker,
+                                'intersection_id': intersection,
+                                'camera_id': camera,
+                                'source_mode': source_mode,
+                                'source_file': source_label,
+                                'video_time_sec': round(first.timestamp, 3),
+                                'captured_at': captured,
+                                'tracking': {
+                                    'track_id': track, 'frames_observed': 3,
+                                    'entry_at': stamp(start, previous.timestamp), 'exit_at': captured,
+                                },
+                                'vehicle': {'type': vehicle_type, 'confidence': float(conf)},
+                                'crossing_direction': screen_direction(previous.point, first.point),
+                                'lane_change': transition,
+                            })
+                            recent_crossings.appendleft(
+                                f"{transition['from_lane']} > {transition['to_lane']}" +
+                                (' | REVISAR' if restricted else '')
+                            )
+
                     if track in completed_set:
                         badge = crossed_badges.get(track)
                         if badge:
                             tracks_overlay.append({'box': (x1, y1, x2, y2), **badge, 'crossed': True})
                         continue
 
-                    point = ((float(box[0]) + float(box[2])) / 2, float(box[3]))
                     position = point_world(matrix, point)
-                    current_side = side(line, point)
+                    on_line = any(side(line, point) == 0 for line in lines)
 
                     s = states.get(track)
                     if s is None:
@@ -529,7 +799,11 @@ async def run(args):
                             'first': seconds,
                             'last_seen': seconds,
                             'world': position,
-                            'side': current_side,
+                            'last_point': point,
+                            'last_time': seconds,
+                            'last_media': media_seconds,
+                            'last_signal_phases': signal_phases,
+                            'first_media': media_seconds,
                             'frames': 1,
                             'type': vehicle_type,
                             'confidence': float(conf),
@@ -539,27 +813,45 @@ async def run(args):
                         )
                         continue
 
+                    pedestrian = s['type'] == 'PERSON'
                     s['frames'] += 1
                     s['last_seen'] = seconds
-                    elapsed = seconds - s['first']
+                    elapsed = (
+                        media_seconds - s['first_media']
+                        if media_seconds is not None and s['first_media'] is not None
+                        else 0
+                    )
                     distance = float(np.linalg.norm(position - s['world']))
                     live_kmh = (
                         distance / elapsed * 3.6
-                        if elapsed >= 0.15 and np.isfinite(distance)
+                        if measure_speed and not pedestrian and elapsed >= 0.15 and np.isfinite(distance)
                         else None
                     )
 
-                    if s['side'] != 0 and current_side != 0 and s['side'] * current_side < 0:
+                    fraction, line_index = first_crossing(
+                        lines, s['last_point'], point, args.crossing_direction, crossing_types, pedestrian
+                    )
+                    if fraction is not None:
+                        crossed_at = s['last_time'] + fraction * (seconds - s['last_time'])
+                        if (
+                            media_seconds is not None and s['last_media'] is not None
+                            and media_seconds > s['last_media'] and elapsed > 0
+                        ):
+                            crossing_media = s['last_media'] + fraction * (media_seconds - s['last_media'])
+                            elapsed = crossing_media - s['first_media']
+                            crossing_point = tuple(
+                                a + fraction * (b - a) for a, b in zip(s['last_point'], point)
+                            )
+                            distance = float(np.linalg.norm(point_world(matrix, crossing_point) - s['world']))
+                        else:
+                            elapsed = 0
                         event_id = str(uuid.uuid4())
-                        captured = (
-                            datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-                            if live_mode
-                            else stamp(start, seconds)
-                        )
-                        entry_at = (
-                            datetime.now(timezone.utc) - timedelta(seconds=max(0.0, elapsed))
-                        ).isoformat(timespec='milliseconds').replace('+00:00', 'Z') if live_mode else stamp(start, s['first'])
+                        captured = stamp(start, crossed_at)
+                        entry_at = stamp(start, s['first'])
 
+                        phase = phase_at(phases, crossed_at)
+                        if not args.phase_timeline and signal_phases[line_index] == s['last_signal_phases'][line_index]:
+                            phase = signal_phases[line_index]
                         event = {
                             'event_id': event_id,
                             'worker_id': worker,
@@ -567,7 +859,10 @@ async def run(args):
                             'camera_id': camera,
                             'source_mode': source_mode,
                             'source_file': source_label,
-                            'video_time_sec': round(seconds, 3),
+                            'video_time_sec': round(crossed_at, 3),
+                            'traffic_light_phase': phase,
+                            'crossing_line': line_index + 1,
+                            'crossing_direction': screen_direction(s['last_point'], point),
                             'captured_at': captured,
                             'tracking': {
                                 'track_id': track,
@@ -578,7 +873,7 @@ async def run(args):
                             'vehicle': {'type': s['type'], 'confidence': s['confidence']},
                         }
                         final_kmh = None
-                        if elapsed > 0 and np.isfinite(distance):
+                        if measure_speed and not pedestrian and elapsed >= 0.15 and np.isfinite(distance):
                             final_kmh = distance / elapsed * 3.6
                             event['speed'] = {
                                 'value_kmh': final_kmh,
@@ -590,7 +885,7 @@ async def run(args):
                         plate = ocr_plate(
                             frame,
                             box,
-                            plate_detector,
+                            None if pedestrian else plate_detector,
                             reader,
                             os.getenv('EVIDENCE_DIR', 'evidences'),
                             intersection,
@@ -615,19 +910,23 @@ async def run(args):
                             'type': s['type'],
                             'speed_kmh': final_kmh,
                             'plate': plate_label,
+                            'trajectory': (s['last_point'], point),
                         }
                         crossed_badges[track] = badge
                         tracks_overlay.append({'box': (x1, y1, x2, y2), **badge, 'crossed': True})
 
-                        summary_parts = [f"#{track} {s['type']}"]
+                        summary_parts = [f"CRUCE {line_index + 1} | #{track} {s['type']} | {phase}"]
                         if final_kmh is not None:
                             summary_parts.append(f'{final_kmh:.1f} km/h')
                         if plate_label:
                             summary_parts.append(plate_label)
                         recent_crossings.appendleft(' | '.join(summary_parts))
                     else:
-                        if current_side != 0:
-                            s['side'] = current_side
+                        if not on_line:
+                            s['last_point'] = point
+                            s['last_time'] = seconds
+                            s['last_media'] = media_seconds
+                            s['last_signal_phases'] = signal_phases
                         tracks_overlay.append(
                             {
                                 'box': (x1, y1, x2, y2),
@@ -638,7 +937,8 @@ async def run(args):
                         )
 
             # Prune tracks that left the scene without crossing the exit line.
-            if index % 60 == 0 and states:
+            if index % 60 == 0:
+                lane_tracker.prune(seconds)
                 stale = [tid for tid, st in states.items() if seconds - st['last_seen'] > 10.0]
                 for tid in stale:
                     del states[tid]
@@ -651,16 +951,21 @@ async def run(args):
                 )
                 annotated = annotate_frame(
                     frame,
-                    image,
-                    line,
+                    image if measure_speed else None,
+                    lines,
+                    signal_phases,
+                    crossing_types,
+                    lanes,
+                    lane_rules,
                     tracks_overlay,
                     list(recent_crossings),
                     hud,
                     speed_limit,
                 )
-                await push_annotated_frame(client, api, headers, camera, annotated, args.stream_quality)
+                await push_frame(client, api, headers, camera, annotated, args.stream_quality)
 
-            if index % 150 == 0:
+            if now_mono - last_outbox_flush >= 5 or index % 150 == 0:
+                last_outbox_flush = now_mono
                 await outbox.flush(client, api, headers)
 
         await outbox.flush(client, api, headers)
@@ -669,17 +974,28 @@ async def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('video', help='Local video path, RTSP URL, or YouTube live URL')
-    parser.add_argument('--calibration', required=True)
+    parser.add_argument('video', nargs='?', help='Source override; defaults to the registered camera URL')
+    parser.add_argument('--calibration', help='Calibration file override; defaults to the registered calibration')
     parser.add_argument('--start-time', help='Capture start ISO 8601 with timezone; defaults to processing start')
     parser.add_argument('--model', default='yolo11n.pt')
+    parser.add_argument('--inference-size', type=int,
+                        help='YOLO input size in pixels (default: 416 live, 640 local video)')
+    parser.add_argument('--inference-threads', type=int,
+                        help='CPU thread limit for PyTorch and OpenCV (default: one per live worker)')
     parser.add_argument('--plate-model', default=os.getenv('PLATE_MODEL'))
     parser.add_argument('--outbox', default='/data/outbox.db')
+    parser.add_argument('--phase-timeline', help='JSON file containing observed signal phases by video time')
+    parser.add_argument('--crossing-direction', choices=('positive', 'negative'),
+                        help='Destination side of the oriented stop line for the monitored approach')
     parser.add_argument('--loop', action='store_true', help='Loop local video files continuously for testing')
     parser.add_argument('--no-stream', action='store_true', help='Disable pushing annotated JPEG frames to backend')
     parser.add_argument('--stream-fps', type=float, default=10.0, help='Max annotated FPS pushed to backend')
     parser.add_argument('--stream-quality', type=int, default=75, help='JPEG quality (1-100) for live stream')
     args = parser.parse_args()
+    if args.inference_size is not None and (args.inference_size < 32 or args.inference_size % 32):
+        parser.error('--inference-size must be a positive multiple of 32')
+    if args.inference_threads is not None and args.inference_threads < 1:
+        parser.error('--inference-threads must be positive')
     asyncio.run(run(args))
 
 

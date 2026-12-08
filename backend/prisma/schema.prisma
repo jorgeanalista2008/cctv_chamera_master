@@ -52,5 +52,19 @@ model Calibration {
   imagePoints Json
   worldPoints Json
   exitLine Json
+  settings Json?
   updatedAt DateTime @updatedAt
+}
+
+model DashboardUser {
+  username String @id
+  passwordHash String
+  createdAt DateTime @default(now())
+}
+
+
+model Camera {
+  code String @id
+  sourceUrl String
+  location String
 }
