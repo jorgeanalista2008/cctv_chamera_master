@@ -22,6 +22,13 @@ services:
       WORKER_TOKEN: ${WORKER_TOKEN:?Set WORKER_TOKEN}
       SPEED_LIMIT_KMH: ${SPEED_LIMIT_KMH:-60}
       EVIDENCE_DIR: /evidences
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
     depends_on:
       db: {condition: service_healthy}
@@ -48,7 +55,8 @@ services:
       CAMERA_ID: ${CAMERA_ID:-cam-01}
       SPEED_LIMIT_KMH: ${SPEED_LIMIT_KMH:-60}
       PLATE_MODEL: ${PLATE_MODEL:-}
-      PLATE_REGEX: ${PLATE_REGEX:-[A-Z0-9]{5,10}}
+      PLATE_COUNTRY: ${PLATE_COUNTRY:-}
+      PLATE_REGEX: ${PLATE_REGEX:-}
       EVIDENCE_DIR: /evidences
     volumes: ["./videos:/videos:ro", "./worker/data:/data", "evidences:/evidences"]
     depends_on: [backend]

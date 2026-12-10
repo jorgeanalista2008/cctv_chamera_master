@@ -14,14 +14,12 @@ from urllib.parse import urljoin, urlparse
 
 from .geometry import orientation
 from .lanes import LaneTracker
+from .plates import matches_plate_format
 
 if 'SSL_CERT_FILE' not in os.environ and Path('/etc/ssl/certs/ca-certificates.crt').exists():
     os.environ['SSL_CERT_FILE'] = '/etc/ssl/certs/ca-certificates.crt'
 
-import cv2
 import httpx
-import numpy as np
-from ultralytics import YOLO
 
 
 def is_youtube_url(source: str) -> bool:
@@ -399,7 +397,7 @@ def stamp(base, seconds):
     return (base + timedelta(seconds=seconds)).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-def ocr_plate(frame, box, detector, reader, evidence, intersection, event_id, captured):
+def ocr_plate(frame, box, detector, reader, evidence, intersection, event_id, captured, vehicle_type):
     if detector is None:
         return None
     x1, y1, x2, y2 = map(int, box)
@@ -435,7 +433,7 @@ def ocr_plate(frame, box, detector, reader, evidence, intersection, event_id, ca
         'text': text,
         'raw_text': raw,
         'confidence': confidence,
-        'is_valid_format': bool(re.fullmatch(os.getenv('PLATE_REGEX', r'[A-Z0-9]{5,10}'), text)),
+        'is_valid_format': matches_plate_format(text, vehicle_type),
         'snapshot_url': f'/api/v1/evidences/{date}/{intersection}/{filename}',
     }
 
@@ -520,6 +518,8 @@ def annotate_frame(
         parts = [f"{item['type']} #{item['track_id']}"]
         if kmh is not None:
             parts.append(f'{kmh:.1f} km/h')
+        if is_speeding:
+            parts.append('EXCESO DE VELOCIDAD')
         if item.get('plate'):
             parts.append(item['plate'])
         draw_label(canvas, ' | '.join(parts), (x1, max(24, y1)), color)
@@ -671,7 +671,7 @@ async def run(args):
     types = {2: 'CAR', 3: 'MOTORCYCLE', 5: 'BUS', 7: 'TRUCK'} if lanes or 'VEHICLE' in crossing_types else {}
     if 'PEDESTRIAN' in crossing_types:
         types[0] = 'PERSON'
-    speed_limit = float(os.getenv('SPEED_LIMIT_KMH', '60'))
+    speed_limit = float((registered or {}).get('speedLimitKmh', os.getenv('SPEED_LIMIT_KMH') or '60'))
     stream_interval = (1.0 / args.stream_fps) if args.stream_fps > 0 else 0.0
     last_stream_push = 0.0
     last_reference_push = -math.inf
@@ -680,6 +680,8 @@ async def run(args):
     fps_frames = 0
     measured_fps = 0.0
     connection = None
+    stats_path = Path(os.environ['CCTV_WORKER_CHILD_STATS']) if 'CCTV_WORKER_CHILD_STATS' in os.environ else None
+    last_stats = -math.inf
 
     async with httpx.AsyncClient(timeout=10) as client:
         await outbox.flush(client, api, headers)
@@ -705,6 +707,12 @@ async def run(args):
                 measured_fps = fps_frames / (now_mono - fps_window_start)
                 fps_window_start = now_mono
                 fps_frames = 0
+
+            if stats_path and now_mono - last_stats >= 3:
+                last_stats = now_mono
+                temp_stats = stats_path.with_suffix('.tmp')
+                temp_stats.write_text(json.dumps({'fps': round(measured_fps, 1)}))
+                temp_stats.replace(stats_path)
 
             if not args.no_stream and now_mono - last_reference_push >= 3:
                 last_reference_push = now_mono
@@ -762,7 +770,7 @@ async def run(args):
                                                          intersection, event_id, captured)
                                 if evidence:
                                     transition['snapshot_url'] = evidence
-                            outbox.add({
+                            event = {
                                 'event_id': event_id,
                                 'worker_id': worker,
                                 'intersection_id': intersection,
@@ -778,7 +786,14 @@ async def run(args):
                                 'vehicle': {'type': vehicle_type, 'confidence': float(conf)},
                                 'crossing_direction': screen_direction(previous.point, first.point),
                                 'lane_change': transition,
-                            })
+                            }
+                            plate = ocr_plate(
+                                frame, box, plate_detector, reader, os.getenv('EVIDENCE_DIR', 'evidences'),
+                                intersection, event_id, captured, vehicle_type,
+                            )
+                            if plate:
+                                event['plate'] = plate
+                            outbox.add(event)
                             recent_crossings.appendleft(
                                 f"{transition['from_lane']} > {transition['to_lane']}" +
                                 (' | REVISAR' if restricted else '')
@@ -891,6 +906,7 @@ async def run(args):
                             intersection,
                             event_id,
                             captured,
+                            vehicle_type,
                         )
                         if plate:
                             event['plate'] = plate
@@ -996,6 +1012,16 @@ def main():
         parser.error('--inference-size must be a positive multiple of 32')
     if args.inference_threads is not None and args.inference_threads < 1:
         parser.error('--inference-threads must be positive')
+    if 'CCTV_WORKER_CHILD_STATS' not in os.environ:
+        from .supervisor import supervise
+
+        raise SystemExit(supervise(args))
+
+    global cv2, np, YOLO
+    import cv2
+    import numpy as np
+    from ultralytics import YOLO
+
     asyncio.run(run(args))
 
 

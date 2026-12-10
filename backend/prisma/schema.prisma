@@ -26,8 +26,10 @@ model TrafficEvent {
   plateId String?
   plate Plate? @relation(fields: [plateId], references: [id])
   payload Json
+  alert TrafficAlert?
   createdAt DateTime @default(now())
   @@index([capturedAt])
+  @@index([cameraId, capturedAt])
   @@index([intersectionId, capturedAt])
 }
 model TrafficMetricWindow {
@@ -42,6 +44,7 @@ model TrafficMetricWindow {
 model TrafficAlert {
   id String @id @default(uuid())
   eventId String @unique
+  event TrafficEvent @relation(fields: [eventId], references: [eventId], onDelete: Cascade)
   intersectionId String
   kind String
   value Float
@@ -59,6 +62,9 @@ model Calibration {
 model DashboardUser {
   username String @id
   passwordHash String
+  role String @default("ADMIN")
+  enabled Boolean @default(true)
+  sessionVersion Int @default(0)
   createdAt DateTime @default(now())
 }
 
@@ -67,4 +73,29 @@ model Camera {
   code String @id
   sourceUrl String
   location String
+  enabled Boolean @default(true)
+  sourceRevision Int @default(0)
+  speedLimitKmh Float?
+}
+
+model AlertEmail {
+  eventId String @id
+  subject String
+  body String
+  attempts Int @default(0)
+  nextAttempt DateTime @default(now())
+  sentAt DateTime?
+  @@index([sentAt, nextAttempt])
+}
+
+model AlertEmailSettings {
+  id Int @id
+  enabled Boolean
+  host String
+  port Int
+  secure Boolean
+  username String
+  passwordCipher String?
+  sender String
+  recipients String[]
 }

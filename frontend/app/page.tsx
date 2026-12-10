@@ -1,6 +1,7 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
 import { io } from 'socket.io-client';
+import AlertEmailSettings from './alert-email-settings';
 import CameraCalibrator, { type CameraCalibration } from './camera-calibrator';
 
 const phaseLabels = {
@@ -14,7 +15,8 @@ const phaseLabels = {
 
 const directionLabels = { LEFT: '← Izquierda', RIGHT: '→ Derecha', UP: '↑ Arriba', DOWN: '↓ Abajo' };
 
-const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+const configuredApi = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+const API = configuredApi === '/' ? '' : configuredApi;
 
 const SESSION_KEY = 'traffic.dashboard.session';
 const CAMERA_KEY = 'traffic.dashboard.camera';
@@ -61,12 +63,25 @@ type Event = {
   source_file?: string;
   video_time_sec?: number;
   vehicle: { type: string };
-  plate?: { text: string; snapshot_url?: string };
+  plate?: { text: string; is_valid_format?: boolean; snapshot_url?: string };
   speed?: { value_kmh: number };
   traffic_light_phase?: keyof typeof phaseLabels;
 };
 type Row = { payload: Event };
-type Camera = { code: string; location: string; youtubeId?: string };
+type Camera = {
+  code: string; location: string; enabled: boolean; speedLimitKmh: number | null; youtubeId?: string; state?: string;
+  lastFrameAt?: number | null; lastWorkerAt?: number | null; lastEventAt?: string | null;
+  fps?: number | null; pending?: number | null;
+};
+type Account = { username: string; role: 'ADMIN' | 'VIEWER'; enabled: boolean };
+const CAMERA_STATES: Record<string, string> = {
+  starting: 'Conectando', processing: 'Procesando', offline: 'Sin conexión', stalled: 'Sin fotogramas',
+  stopped: 'Worker detenido', pausing: 'Pausando', paused: 'En pausa',
+};
+
+function statusTime(value?: number | string | null) {
+  return value ? new Date(value).toLocaleString() : '—';
+}
 type EventPage = { rows: Row[]; total: number; page: number; totalPages: number };
 type Metric = { count: number; speedSum: number; speedCount: number };
 
@@ -108,10 +123,13 @@ export default function Home() {
   const [showPassword, setShowPassword] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [history, setHistory] = useState<EventPage>({ rows: [], total: 0, page: 1, totalPages: 1 });
+  const [historyTab, setHistoryTab] = useState<'events' | 'violations'>('events');
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [historyFrom, setHistoryFrom] = useState('');
+  const [historyTo, setHistoryTo] = useState('');
   const [phase, setPhase] = useState('');
   const [movement, setMovement] = useState('');
   const [revision, setRevision] = useState(0);
@@ -126,9 +144,19 @@ export default function Home() {
   const [streamStatus, setStreamStatus] = useState<'waiting' | 'live'>('waiting');
   const [streamKey, setStreamKey] = useState(0);
   const [cameras, setCameras] = useState<Camera[]>([]);
+  const [account, setAccount] = useState<Pick<Account, 'username' | 'role'> | null>(null);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accessError, setAccessError] = useState('');
+  const [accessBusy, setAccessBusy] = useState(false);
+  const [editUser, setEditUser] = useState<Account | null>(null);
+  const [editCamera, setEditCamera] = useState<Camera | null>(null);
+  const [cameraBusy, setCameraBusy] = useState(false);
+  const [cameraRefresh, setCameraRefresh] = useState(0);
+  const isAdmin = account?.role === 'ADMIN';
   const [cameraCode, setCameraCode] = useState('');
   const [cameraUrl, setCameraUrl] = useState('');
   const [cameraLocation, setCameraLocation] = useState('');
+  const [cameraSpeedLimit, setCameraSpeedLimit] = useState('');
   const [cameraError, setCameraError] = useState('');
   const [registeringCamera, setRegisteringCamera] = useState(false);
   const [calibration, setCalibration] = useState<CameraCalibration | null>(null);
@@ -149,6 +177,10 @@ export default function Home() {
     setToken('');
     setStreamToken('');
     setShowPassword(false);
+    setAccount(null);
+    setAccounts([]);
+    setEditUser(null);
+    setEditCamera(null);
     setError(message);
   }, []);
 
@@ -178,18 +210,42 @@ export default function Home() {
   useEffect(() => {
     if (!token) return;
     const controller = new AbortController();
-    request('/cameras', { signal: controller.signal })
-      .then((items: Camera[]) => {
+    request('/auth/me', { signal: controller.signal }).then(setAccount).catch(() => {});
+    return () => controller.abort();
+  }, [request, token]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const controller = new AbortController();
+    request('/users', { signal: controller.signal }).then(setAccounts).catch((error: Error) => {
+      if (!controller.signal.aborted) setAccessError(error.message);
+    });
+    return () => controller.abort();
+  }, [isAdmin, request]);
+
+  useEffect(() => {
+    if (!token) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function load() {
+      try {
+        const items: Camera[] = await request('/cameras', { signal: controller.signal });
         if (controller.signal.aborted) return;
         setCameras(items);
         setCamera((previous) => items.some((item) => item.code === previous)
           ? previous : (items[0]?.code ?? previous));
-      })
-      .catch(() => {
+      } catch {
         if (!controller.signal.aborted) setCameraError('No se pudo cargar el registro de cámaras.');
-      });
-    return () => controller.abort();
-  }, [request, token]);
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(load, 4000);
+      }
+    }
+    void load();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [request, token, cameraRefresh]);
 
   useEffect(() => {
     if (!token || !camera) return;
@@ -243,6 +299,59 @@ export default function Home() {
     setPage(1);
   }
 
+  function changeHistoryTab(tab: typeof historyTab) {
+    if (tab === historyTab) return;
+    setHistoryTab(tab);
+    setHistory({ rows: [], total: 0, page: 1, totalPages: 1 });
+    setHistoryError('');
+    setHistoryLoading(true);
+    setPage(1);
+  }
+
+  async function updateCamera(item: Camera, data: { enabled?: boolean; location?: string; sourceUrl?: string; speedLimitKmh?: number | null }) {
+    setCameraBusy(true);
+    setCameraError('');
+    try {
+      const saved: Camera = await request('/cameras/' + encodeURIComponent(item.code), {
+        method: 'PATCH', body: JSON.stringify(data),
+      });
+      setCameras((items) => items.map((row) => row.code === saved.code ? { ...row, ...saved } : row));
+      setCameraRefresh((value) => value + 1);
+      if (data.location !== undefined) setEditCamera(null);
+    } catch (error) {
+      setCameraError((error as Error).message);
+    } finally {
+      setCameraBusy(false);
+    }
+  }
+
+  async function saveAccount(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const password = String(data.get('password') ?? '');
+    const role = data.get('role');
+    setAccessBusy(true);
+    setAccessError('');
+    try {
+      const saved: Account = await request(editUser ? '/users/' + encodeURIComponent(editUser.username) : '/users', {
+        method: editUser ? 'PATCH' : 'POST',
+        body: JSON.stringify(editUser
+          ? { role, enabled: data.get('enabled') === 'on', ...(password ? { password } : {}) }
+          : { username: data.get('username'), role, password }),
+      });
+      setAccounts((items) => [...items.filter((item) => item.username !== saved.username), saved]
+        .sort((a, b) => a.username.localeCompare(b.username)));
+      form.reset();
+      setEditUser(null);
+      if (saved.username === account?.username) signOut('Tus permisos se actualizaron. Vuelve a iniciar sesión.');
+    } catch (error) {
+      setAccessError((error as Error).message);
+    } finally {
+      setAccessBusy(false);
+    }
+  }
+
   async function registerCamera(e: React.FormEvent) {
     e.preventDefault();
     if (registeringCamera) return;
@@ -251,13 +360,18 @@ export default function Home() {
     try {
       const item: Camera = await request('/cameras', {
         method: 'POST',
-        body: JSON.stringify({ code: cameraCode.trim(), sourceUrl: cameraUrl, location: cameraLocation }),
+        body: JSON.stringify({
+          code: cameraCode.trim(), sourceUrl: cameraUrl, location: cameraLocation,
+          speedLimitKmh: Number(cameraSpeedLimit),
+        }),
       });
       setCameras((items) => [...items, item].sort((a, b) => a.code.localeCompare(b.code)));
       selectCamera(item.code);
+      setCameraRefresh((value) => value + 1);
       setCameraCode('');
       setCameraUrl('');
       setCameraLocation('');
+      setCameraSpeedLimit('');
     } catch (error) {
       setCameraError((error as Error).message);
     } finally {
@@ -287,7 +401,14 @@ export default function Home() {
       q.set('camera', camera);
       if (phase) q.set('phase', phase);
       if (movement) q.set('movement', movement);
+      if (historyTab === 'violations') q.set('violation', 'speeding');
       try {
+        if (historyFrom && historyTo && historyFrom > historyTo) {
+          setHistoryError('La fecha y hora inicial deben ser anteriores o iguales a las finales.');
+          return;
+        }
+        if (historyFrom) q.set('from', new Date(historyFrom + 'Z').toISOString());
+        if (historyTo) q.set('before', new Date(new Date(historyTo + 'Z').getTime() + 60000).toISOString());
         const data = await request('/events?' + q, { signal: controller.signal });
         if (!controller.signal.aborted) setHistory(data);
       } catch {
@@ -300,13 +421,13 @@ export default function Home() {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [token, request, plate, type, minSpeed, camera, phase, movement, page, pageSize, revision]);
+  }, [token, request, plate, type, minSpeed, camera, phase, movement, historyTab, historyFrom, historyTo, page, pageSize, revision]);
 
   useEffect(() => {
     if (!token) return;
     void fetchStreamToken();
     const timer = setInterval(() => void fetchStreamToken(), 10 * 60 * 1000);
-    const socket = io(API, { auth: { token } });
+    const socket = io(API || window.location.origin, { auth: { token } });
     let pending: ReturnType<typeof setTimeout> | undefined;
     const refresh = () => {
       if (pending) return;
@@ -419,7 +540,9 @@ export default function Home() {
           <a href="#video">Video en vivo</a>
           <a href="#historial">Historial</a>
           <a href="#camaras">Cámaras</a>
-          <a href="#calibracion">Calibración</a>
+          {isAdmin && <a href="#calibracion">Calibración</a>}
+          {isAdmin && <a href="#accesos">Accesos</a>}
+          {isAdmin && <a href="#alertas-correo">Alertas por correo</a>}
         </nav>
       </header>
 
@@ -477,7 +600,9 @@ export default function Home() {
 
         <div className="live-grid">
           <div className="video-frame">
-            {viewMode === 'youtube' && referenceId ? (
+            {selectedCamera?.enabled === false ? (
+              <div className="stream-placeholder"><p>Vigilancia en pausa</p></div>
+            ) : viewMode === 'youtube' && referenceId ? (
               <iframe
                 src={`https://www.youtube.com/embed/${referenceId}`}
                 title={`Transmisión de referencia · ${camera}`}
@@ -558,6 +683,12 @@ export default function Home() {
 
       <section id="historial">
         <h2>Historial · {camera}</h2>
+        <div className="filters" role="group" aria-label="Vista del historial">
+          <button type="button" className={historyTab === 'events' ? undefined : 'secondary'}
+            aria-pressed={historyTab === 'events'} onClick={() => changeHistoryTab('events')}>Eventos</button>
+          <button type="button" className={historyTab === 'violations' ? undefined : 'secondary'}
+            aria-pressed={historyTab === 'violations'} onClick={() => changeHistoryTab('violations')}>Faltas</button>
+        </div>
         <div className="filters">
           <input
             placeholder="Matrícula"
@@ -593,7 +724,16 @@ export default function Home() {
             <option value="lane-change">Cambios de carril</option>
             <option value="review">Posibles infracciones</option>
           </select>
+          <label>Desde (UTC)
+            <input type="datetime-local" value={historyFrom} step={60}
+              onChange={(e) => { setHistoryFrom(e.target.value); setPage(1); }} />
+          </label>
+          <label>Hasta (UTC)
+            <input type="datetime-local" value={historyTo} step={60}
+              onChange={(e) => { setHistoryTo(e.target.value); setPage(1); }} />
+          </label>
           <button className="secondary" onClick={() => {
+            setHistoryFrom(''); setHistoryTo('');
             setPlate(''); setType(''); setMinSpeed(''); setPhase(''); setMovement(''); setPage(1);
           }}>Limpiar filtros</button>
         </div>
@@ -615,9 +755,10 @@ export default function Home() {
             <tbody>
               {events.length === 0 && (
                 <tr><td colSpan={8}>{historyLoading ? 'Cargando eventos…' : historyError ||
-                  (plate || type || minSpeed || phase || movement
+                  (plate || type || minSpeed || phase || movement || historyFrom || historyTo
                     ? 'No hay eventos que coincidan con los filtros.'
-                    : 'Aún no hay cruces registrados.')}</td></tr>
+                    : historyTab === 'violations' ? 'Aún no hay excesos de velocidad registrados.'
+                      : 'Aún no hay cruces registrados.')}</td></tr>
               )}
               {events.map((e) => (
                 <tr key={e.event_id}>
@@ -635,8 +776,12 @@ export default function Home() {
                       </>
                     ) : (e.crossing_direction ? directionLabels[e.crossing_direction] : '—')}
                   </td>
-                  <td>{e.plate?.text || '—'}</td>
-                  <td>{e.speed ? e.speed.value_kmh.toFixed(1) + ' km/h' : '—'}</td>
+                  <td>{e.plate?.text || '—'}
+                    {e.plate?.is_valid_format === false && <div><small>Revisar formato</small></div>}
+                  </td>
+                  <td>{e.speed ? e.speed.value_kmh.toFixed(1) + ' km/h' : '—'}
+                    {historyTab === 'violations' && <div><small>Exceso de velocidad</small></div>}
+                  </td>
                   <td>{phaseLabels[e.traffic_light_phase ?? 'UNKNOWN']}</td>
                   <td>
                     {e.lane_change?.snapshot_url && <Snapshot path={e.lane_change.snapshot_url} token={token}
@@ -663,8 +808,51 @@ export default function Home() {
       </section>
 
       <section id="camaras">
-        <h2>Registro de cámaras</h2>
-        <form onSubmit={registerCamera} className="camera-form">
+        <h2>Cámaras</h2>
+        {cameras.map((item) => (
+          <div key={item.code} className="camera-form">
+            <div>
+              <strong>{item.code} · {item.location}</strong>
+              <p>Límite de velocidad {item.speedLimitKmh == null ? 'general' : item.speedLimitKmh + ' km/h'}</p>
+              <p>{CAMERA_STATES[item.state ?? ''] ?? 'Actualizando'}
+                {item.fps != null && ' · ' + item.fps.toFixed(1) + ' FPS'}
+                {item.pending != null && ' · ' + item.pending + ' en cola'}</p>
+              <small>Worker {statusTime(item.lastWorkerAt)} · Fotograma {statusTime(item.lastFrameAt)}
+                {' · Último evento ' + statusTime(item.lastEventAt)}</small>
+            </div>
+            {isAdmin && <>
+              <button type="button" className="secondary" disabled={cameraBusy}
+                onClick={() => void updateCamera(item, { enabled: !item.enabled })}>
+                {item.enabled ? 'Pausar vigilancia' : 'Reactivar vigilancia'}
+              </button>
+              <button type="button" className="secondary" onClick={() => setEditCamera(item)}>Editar</button>
+            </>}
+          </div>
+        ))}
+        {isAdmin && editCamera && <form key={editCamera.code} className="camera-form" onSubmit={(event) => {
+          event.preventDefault();
+          const data = new FormData(event.currentTarget);
+          const sourceUrl = String(data.get('sourceUrl') ?? '').trim();
+          const speedLimit = String(data.get('speedLimitKmh') ?? '');
+          void updateCamera(editCamera, {
+            location: String(data.get('location') ?? ''), ...(sourceUrl ? { sourceUrl } : {}),
+            speedLimitKmh: speedLimit === '' ? null : Number(speedLimit),
+          });
+        }}>
+          <label>Ubicación de {editCamera.code}
+            <input name="location" defaultValue={editCamera.location} maxLength={200} required />
+          </label>
+          <label>Límite de velocidad (km/h)
+            <input name="speedLimitKmh" type="number" min="0.01" step="any"
+              defaultValue={editCamera.speedLimitKmh ?? ''} placeholder="Usar límite general" />
+          </label>
+          <label>Nuevo enlace de video
+            <input name="sourceUrl" placeholder="Deja vacío para conservarlo" maxLength={2048} />
+          </label>
+          <button disabled={cameraBusy}>Guardar cámara</button>
+          <button type="button" className="secondary" onClick={() => setEditCamera(null)}>Cancelar</button>
+        </form>}
+        {isAdmin && <form onSubmit={registerCamera} className="camera-form">
           <label>Código
             <input value={cameraCode} onChange={(e) => setCameraCode(e.target.value)}
               placeholder="cam-02" pattern="[A-Za-z0-9_\-]+" maxLength={100} required />
@@ -677,12 +865,46 @@ export default function Home() {
             <input value={cameraLocation} onChange={(e) => setCameraLocation(e.target.value)}
               placeholder="Intersección o dirección" maxLength={200} required />
           </label>
+          <label>Límite de velocidad (km/h)
+            <input type="number" min="0.01" step="any" value={cameraSpeedLimit}
+              onChange={(e) => setCameraSpeedLimit(e.target.value)} required />
+          </label>
           <button disabled={registeringCamera}>{registeringCamera ? 'Registrando…' : 'Registrar cámara'}</button>
-        </form>
+        </form>}
         {cameraError && <p role="alert">{cameraError}</p>}
       </section>
 
-      <section id="calibracion">
+      {isAdmin && <section id="accesos">
+        <h2>Accesos</h2>
+        {accounts.map((user) => <p key={user.username}>
+          {user.username} · {user.role === 'ADMIN' ? 'Administrador' : 'Consulta'} · {user.enabled ? 'Activo' : 'Inhabilitado'}
+          {' '}<button type="button" className="secondary" onClick={() => setEditUser(user)}>Editar</button>
+        </p>)}
+        <form key={editUser?.username ?? 'new'} onSubmit={saveAccount} className="camera-form">
+          <label>Usuario
+            <input name="username" defaultValue={editUser?.username} readOnly={Boolean(editUser)}
+              pattern="[A-Za-z0-9_.\-]+" maxLength={64} required />
+          </label>
+          <label>{editUser ? 'Nueva contraseña (opcional)' : 'Contraseña inicial'}
+            <input name="password" type="password" autoComplete="new-password" minLength={12} maxLength={256}
+              required={!editUser} />
+          </label>
+          <label>Permiso
+            <select name="role" defaultValue={editUser?.role ?? 'VIEWER'}>
+              <option value="VIEWER">Consulta</option>
+              <option value="ADMIN">Administrador</option>
+            </select>
+          </label>
+          {editUser && <label><input type="checkbox" name="enabled" defaultChecked={editUser.enabled} /> Acceso habilitado</label>}
+          <button disabled={accessBusy}>{editUser ? 'Guardar acceso' : 'Crear usuario'}</button>
+          {editUser && <button type="button" className="secondary" onClick={() => setEditUser(null)}>Cancelar</button>}
+        </form>
+        {accessError && <p role="alert">{accessError}</p>}
+      </section>}
+
+      {isAdmin && <AlertEmailSettings request={request} />}
+
+      {isAdmin && <section id="calibracion">
         <h2>Calibración visual · {camera}</h2>
         {calibrationBusy && <p>Cargando calibración…</p>}
         {calibrationError && <p role="alert">{calibrationError}</p>}
@@ -714,7 +936,7 @@ export default function Home() {
             }}
           />
         )}
-      </section>
+      </section>}
     </main>
   );
 }

@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsDefined, IsIn, IsInt, IsNumber, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Matches, Min, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsDateString, IsDefined, IsEmail, IsIn, IsInt, IsNumber, IsNotEmpty, IsOptional, IsString, IsUUID, Max, MaxLength, Matches, Min, ValidateNested } from 'class-validator';
 class Tracking { @IsInt() @Min(0) track_id!:number; @IsInt() @Min(1) frames_observed!:number; @IsDateString() entry_at!:string; @IsDateString() exit_at!:string; }
 class Vehicle { @IsIn(['CAR','MOTORCYCLE','BUS','TRUCK','VAN','PERSON','UNKNOWN']) type!:string; @IsNumber() @Min(0) @Max(1) confidence!:number; }
 class PlateDto { @IsString() @MaxLength(32) text!:string; @IsString() @MaxLength(128) raw_text!:string; @IsNumber() @Min(0) @Max(1) confidence!:number; @IsBoolean() is_valid_format!:boolean; @IsOptional() @IsString() @MaxLength(512) snapshot_url?:string; }
@@ -26,6 +26,7 @@ export class CameraDto {
   @Matches(/^[\w-]{1,100}$/) code!: string;
   @IsString() @IsNotEmpty() @MaxLength(2048) sourceUrl!: string;
   @IsString() @IsNotEmpty() @MaxLength(200) location!: string;
+  @IsOptional() @IsNumber() @Min(0.01) speedLimitKmh?: number | null;
 }
 
 class LaneAreaDto {
@@ -53,4 +54,40 @@ export class CalibrationDto {
   @IsOptional() @IsArray() @ArrayMaxSize(40) @ValidateNested({ each: true })
   @Type(() => LaneRuleDto) laneRules?: LaneRuleDto[];
   @IsOptional() @IsBoolean() measureSpeed?: boolean;
+}
+
+export class CameraUpdateDto {
+  @IsOptional() @IsBoolean() enabled?: boolean;
+  @IsOptional() @IsNumber() @Min(0.01) speedLimitKmh?: number | null;
+  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(200) location?: string;
+  @IsOptional() @IsString() @IsNotEmpty() @MaxLength(2048) sourceUrl?: string;
+}
+
+export class WorkerStatusDto {
+  @IsIn(['starting', 'processing', 'stalled', 'paused', 'stopped']) state!: string;
+  @IsOptional() @IsNumber() @Min(0) fps?: number;
+  @IsOptional() @IsInt() @Min(0) pending?: number;
+}
+
+export class DashboardUserDto {
+  @Matches(/^[a-zA-Z0-9_.-]{1,64}$/) username!: string;
+  @IsString() @Matches(/^[\s\S]{12,256}$/) password!: string;
+  @IsIn(['ADMIN', 'VIEWER']) role!: string;
+}
+
+export class DashboardUserUpdateDto {
+  @IsOptional() @IsBoolean() enabled?: boolean;
+  @IsOptional() @IsIn(['ADMIN', 'VIEWER']) role?: string;
+  @IsOptional() @IsString() @Matches(/^[\s\S]{12,256}$/) password?: string;
+}
+
+export class AlertEmailSettingsDto {
+  @IsBoolean() enabled!: boolean;
+  @IsString() @Matches(/^(?:[a-zA-Z0-9][a-zA-Z0-9.-]{0,252})?$/) host!: string;
+  @IsInt() @Min(1) @Max(65535) port!: number;
+  @IsBoolean() secure!: boolean;
+  @IsString() @MaxLength(320) username!: string;
+  @IsOptional() @IsString() @MaxLength(1024) password?: string;
+  @IsOptional() @IsEmail() @MaxLength(320) sender?: string;
+  @IsArray() @ArrayMaxSize(20) @IsEmail({}, { each: true }) recipients!: string[];
 }
